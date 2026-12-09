@@ -1,12 +1,14 @@
 """End to end wiring.
 
 ``build`` turns a batch of raw lines into the state every later call works
-against; ``plan`` answers one request; ``summarize`` and ``text`` expose the run
-summary.
+against; ``plan`` answers one request; ``summarize`` and ``text`` expose the
+run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+Intake is a single validation pass over the lines, so a very large batch is
+never materialised twice and the accounting stays linear in the batch size.
+A rejected line is counted once and never perturbs accepted statistics; a
+rejected request is answered with ``ok=False`` and likewise leaves the
+cache, the query meter and every counter untouched.
 """
 
 from __future__ import annotations
@@ -22,27 +24,25 @@ DEFAULT_CAPACITY = 8
 
 
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
-    """Build the state for a batch of raw lines."""
+    """Build the state for a batch of raw take lines."""
     meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     for position, record in enumerate(records):
         record["id"] = position
     index_obj = index_mod.build(records, meter=meter)
+
+    rejected = sum(reasons.values())
     return {
         "capacity": capacity,
         "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
+        # Query accounting uses a dedicated meter so the intake meter handed
+        # to build stays scoped to ingestion and structure construction.
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": rejected,
             "reject_reasons": reasons,
             "plans": 0,
             "candidates": 0,
@@ -52,6 +52,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def plan(state, spec):
     """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)

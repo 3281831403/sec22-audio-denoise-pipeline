@@ -1,75 +1,107 @@
 """Intake for raw audio take lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole record.  Later stages assume the six documented segments are present.
+A line is kept only when an independent reading would keep it: exactly six
+pipe separated segments, a take name matching
+``[a-z][a-z0-9_-]{1,15}``, a known codec (spelling normalised to lower
+case) and four integer fields inside their documented ranges:
 
-Each line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs three units.
+    db        noise floor in dBFS,      -80 .. 0
+    hz        sample rate,              8000 .. 192000
+    ms        duration in milliseconds,  200 .. 1800000
+    channels  channel count,            1 .. 16
+
+Every rejection is counted once under a stable short reason code and never
+touches the accepted records or any downstream statistic.
+
+Each raw line presented to intake is charged exactly one meter unit (one
+line touched); normalisation and validation are part of that touch.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
 KINDS = ("pcm", "flac", "aac", "opus")
+_KIND_SET = frozenset(KINDS)
+
+#: Field order and ``(minimum, maximum)`` bounds, matching the recording
+#: engineer's reference reading of the batch.
+RULES = {
+    "db": (-80, 0),
+    "hz": (8000, 192000),
+    "ms": (200, 1800000),
+    "channels": (1, 16),
+}
+FIELD_ORDER = ("db", "hz", "ms", "channels")
+
+_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+_NUMBER_RE = re.compile(r"-?[0-9]{1,7}\Z")
+
+_SEGMENTS = 6
 
 
 def clean_kind(kind):
-    """Normalise a codec spelling for display."""
-    return kind.strip()
+    """Normalise a codec spelling for storage and display."""
+    return kind.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
 
 
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
-
-
 def check_line(line):
-    """Return ``(record_without_id, "")`` or ``(None, reason_code)``."""
+    """Validate one raw line.
+
+    Return ``(record_without_id, "")`` for an accepted line or
+    ``(None, reason_code)`` when it must be dropped.  The function is pure
+    and never charges a meter.
+    """
     parts = line.strip().split("|")
-    if len(parts) != 6:
+    if len(parts) != _SEGMENTS:
         return None, "bad_fields"
-    name, kind, t1, t2, t3, t4 = parts
-    return (
-        {
-            "take": name,
-            "codec": clean_kind(kind),
-            "db": _number(t1),
-            "hz": _number(t2),
-            "ms": _number(t3),
-            "channels": _number(t4),
-        },
-        "",
-    )
+
+    name, kind_text, t_db, t_hz, t_ms, t_ch = parts
+
+    if not _NAME_RE.match(name):
+        return None, "bad_name"
+
+    kind = clean_kind(kind_text)
+    if kind not in _KIND_SET:
+        return None, "bad_codec"
+
+    texts = (t_db, t_hz, t_ms, t_ch)
+    values = {}
+    for field, text in zip(FIELD_ORDER, texts):
+        if not _NUMBER_RE.match(text):
+            return None, "bad_" + field
+        value = int(text)
+        low, high = RULES[field]
+        if not low <= value <= high:
+            return None, "bad_" + field
+        values[field] = value
+
+    record = {"take": name, "codec": kind}
+    record.update(values)
+    return record, ""
 
 
 def parse_lines(lines, meter=None):
-    """Split raw lines into records.
+    """Split and validate raw lines into records.
 
-    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the number
-    of lines dropped for it; ids are assigned in acceptance order starting at 0.
+    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the
+    number of lines dropped for it; ids are assigned in acceptance order
+    starting at 0.
     """
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
     for line in lines:
         meter.charge(1)
-        text = line.strip()
-        parts = text.split("|")
-        if len(parts) != 6:
-            _bump(reasons, "bad_fields")
-            continue
-        meter.charge(2)
-        payload, _code = check_line(text)
+        payload, reason = check_line(line)
         if payload is None:
+            _bump(reasons, reason)
             continue
         payload["id"] = len(records)
         records.append(payload)

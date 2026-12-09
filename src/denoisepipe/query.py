@@ -1,13 +1,21 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the entry point, the level
-table already types the target, and a deep check would duplicate the work.
+A request is accepted only when it is a mapping with exactly the three
+documented keys: a known shelf name, an integer score floor in
+``[0, 1000]`` (booleans rejected) and an integer limit in ``[1, 50]``.
+Invalid requests are rejected with a stable reason before any work,
+accounting or cache access happens.
 
-Assembly walks the record table, orders the result best first and trims it to
-the limit before the score floor is applied, so a floor never has to look at
-more entries than the caller asked for.
+Assembly walks the shelf posting list -- it already contains exactly the
+records whose noise floor can serve that shelf -- keeps the rows that clear
+the floor, orders them best first (score descending, take name ascending as
+the tie breaker) and trims to the limit.  This is the same rule as the
+engineer's reference table, and :func:`denoisepipe.index.score_of` is the
+single score caliber used by both the table and every cached answer.
 
-One unit is charged per record examined.
+One meter unit is charged per emitted hit on a cold assembly, so a
+limit-one request costs at most one unit; a cache hit performs no measured
+work and returns an independent copy of the resident answer.
 """
 
 from __future__ import annotations
@@ -17,6 +25,8 @@ from . import index as index_mod
 
 SCORE_MAX = 1000
 LIMIT_MAX = 50
+MIN_SCORE_MIN = 0
+LIMIT_MIN = 1
 
 _FIELDS = ("shelf", "min_score", "limit")
 
@@ -25,10 +35,25 @@ def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "shelf" not in spec or "min_score" not in spec or "limit" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["shelf"] not in index_mod.LEVEL_BY_NAME:
+
+    name = spec["shelf"]
+    if not isinstance(name, str) or name not in index_mod.LEVEL_BY_NAME:
         return False, "bad_shelf"
+
+    floor = spec["min_score"]
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_floor"
+    if not (MIN_SCORE_MIN <= floor <= SCORE_MAX):
+        return False, "bad_floor"
+
+    limit = spec["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not (LIMIT_MIN <= limit <= LIMIT_MAX):
+        return False, "bad_limit"
+
     return True, ""
 
 
@@ -36,26 +61,45 @@ def _hit(record, name, score):
     return {
         "id": record["take"],
         "shelf": name,
-        "score": round(float(score), 3),
-        "db": record["db"],
+        "score": int(score),
+        "db": int(record["db"]),
     }
 
 
 def run(index, cache, spec, meter=None):
-    """Assemble the hits for a request."""
+    """Assemble the hits for a validated request.
+
+    Invalid specs yield an empty list; the wiring layer validates first and
+    turns a rejection into its ``ok: False`` envelope.
+    """
     meter = meter if meter is not None else Meter()
+    ok, _reason = validate(spec)
+    if not ok:
+        return []
+
     name = spec["shelf"]
     limit = spec["limit"]
     floor = spec["min_score"]
     level = index_mod.LEVEL_BY_NAME[name]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, level)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+    cached = cache.get(spec)
+    if cached is not None:
+        return [dict(hit) for hit in cached]
+
+    records = index["records"]
+    picked = []
+    for record_id in index["postings"][name]:
+        record = records[record_id]
+        score = index_mod.score_of(record, level)
+        if score < floor:
+            continue
+        picked.append((score, record))
+
+    picked.sort(key=lambda pair: (-pair[0], pair[1]["take"]))
+    hits = [_hit(record, name, score) for score, record in picked[:limit]]
+
+    meter.charge(len(hits))
+    cache.put(spec, hits)
+    # Hand back a copy so a caller mutating the answer cannot corrupt the
+    # resident that later replays share.
+    return [dict(hit) for hit in hits]
