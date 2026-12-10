@@ -1,30 +1,32 @@
-"""Bounded store for assembled request results.
+"""Bounded store for assembled request answers.
 
-The key of an entry is the shelf and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct requests cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of requests shifts.
+The cache key is the full request triple ``(shelf, min_score, limit)``: the
+noise tier, the score floor and the trim limit together define one answer
+caliber.  Two requests that merely share a shelf must never share a stored
+answer, otherwise a floor or limit from one request can leak into another.
 
-Values are handed back exactly as they were stored.
+The resident set is bounded by ``capacity`` with deterministic FIFO eviction;
+``capacity == 0`` means nothing is resident (and the reported size is 0).
+Answers are stored as the exact final hit lists produced by the query stage,
+so a cache hit and a fresh computation use the same caliber by construction.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
+        self.capacity = max(0, int(capacity))
         self._data = {}
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("shelf"), spec.get("limit"))
+        """Canonical cache key for a validated request spec."""
+        return (spec["shelf"], spec["min_score"], spec["limit"])
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -36,13 +38,19 @@ class Cache:
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        if self.capacity == 0:
+            return
+        if len(self._data) >= self.capacity:
+            # Deterministic FIFO victim: the oldest resident entry.
+            oldest = next(iter(self._data))
+            del self._data[oldest]
         self._data[key] = value
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return sorted(self._data)
